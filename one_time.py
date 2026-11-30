@@ -1,13 +1,7 @@
-from curl_cffi import requests
-import json
 import re
-import feedparser
-from bs4 import BeautifulSoup
-
-with open("cookies.json", "r", encoding="utf-8") as filp:
-    raw_cookies = json.load(filp)
-
-COOKIES = {cookie['name'] : cookie['value'] for cookie in raw_cookies}
+import sys
+import time
+import requests
 
 PATTERN = re.compile(
     r"(100.*days.*code.*angela.*yu)|"  # Case 1: Course Name ... Instructor
@@ -16,43 +10,59 @@ PATTERN = re.compile(
     re.IGNORECASE
 )
 
-reddit_url="https://www.reddit.com/r/udemyfreeebies/.rss"
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/atom+xml",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Sec-Ch-Ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-}
-
-session = requests.Session(impersonate="chrome120")
-session.cookies.update(COOKIES)
-session.headers.update(HEADERS)
-
-response = session.get(reddit_url)
-feed = feedparser.parse(response.content)
-entry = next(e for e in feed.entries if "Udemy Free Courses" in e.title)
-soup = BeautifulSoup(entry.content[0].value, "html.parser")
-lines = [f"# {entry.title}", ""]
-for li in soup.find_all("li"):
-    a = li.find("a")
-    if not a:
-        continue
-    url = a["href"]
-    a.extract()
-    title = li.get_text(" ", strip=True)
-    title = title.replace("[", r"\[").replace("]", r"\]")
-    lines.append(f"* {title} [REDEEM OFFER]({url})")
+ARCTIC = "https://arctic-shift.photon-reddit.com"
+LIMIT = 25
+RETRIES = 5
+RETRY_WAIT_S = 30
 
 
-data = "\n".join(lines)
+def fetch_daily_selftext():
+    """Return selftext of newest 'Udemy Free Courses' post. Retry any failure."""
+    last_error = None
+    for attempt in range(RETRIES + 1):
+        try:
+            response = requests.get(
+                f"{ARCTIC}/api/posts/search",
+                params={"subreddit": "udemyfreeebies", "limit": LIMIT, "sort": "desc"},
+                timeout=15,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+
+            posts = response.json().get("data")
+            if not isinstance(posts, list) or not posts:
+                raise RuntimeError("Empty or invalid 'data' in response")
+
+            post = next((p for p in posts if "Udemy Free Courses" in p.get("title", "")), None)
+            if not post:
+                raise RuntimeError(f"No daily post in newest {LIMIT} posts")
+
+            selftext = post.get("selftext") or ""
+            if not selftext.strip():
+                raise RuntimeError("Daily post has empty selftext")
+
+            print(f"Using post: {post['title']}")
+            return selftext
+        except Exception as e:
+            last_error = e
+            if attempt < RETRIES:
+                print(f"Attempt {attempt + 1}/{RETRIES + 1} failed: {e}")
+                print(f"Retry in {RETRY_WAIT_S}s ({RETRIES - attempt} retries left)...")
+                time.sleep(RETRY_WAIT_S)
+    raise RuntimeError(f"Gave up after {RETRIES + 1} attempts. Last error: {last_error}")
+
+
+try:
+    data = fetch_daily_selftext()
+except Exception as e:
+    print(f"CRITICAL FAILURE: {e}")
+    sys.exit(1)
 
 with open("courses.txt", "w", encoding="utf-8") as filp:
     filp.write(data)
 
 print("--- Scraper Hit Verification ---")
+lines = data.splitlines()
 matches = [line for line in lines if PATTERN.search(line)]
 if matches:
     for m in matches:
