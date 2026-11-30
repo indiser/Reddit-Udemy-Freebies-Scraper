@@ -1,17 +1,13 @@
-from curl_cffi import requests
 import re
-import json
-import feedparser
-from bs4 import BeautifulSoup
+import sys
+import time
+import requests
 
 # 1. CONSTANTS
-limit=10
-SUBREDDIT_URL = f"https://www.reddit.com/r/udemyfreeebies/.rss?limit={limit}"
-
-with open("cookies.json", "r", encoding="utf-8") as filp:
-    raw_cookies = json.load(filp)
-
-COOKIES = {cookie['name'] : cookie['value'] for cookie in raw_cookies}
+limit = 10
+ARCTIC = "https://arctic-shift.photon-reddit.com"
+RETRIES = 5
+RETRY_WAIT_S = 30
 
 PATTERN = re.compile(
     r"(100.*days.*code.*angela.*yu)|"  # Case 1: Course Name ... Instructor
@@ -20,37 +16,41 @@ PATTERN = re.compile(
     re.IGNORECASE
 )
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/atom+xml",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Sec-Ch-Ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-}
 
-session = requests.Session(impersonate="chrome120")
-session.cookies.update(COOKIES)
-session.headers.update(HEADERS)
+def fetch_posts():
+    """Return list of posts. Retry any failure up to RETRIES times."""
+    last_error = None
+    for attempt in range(RETRIES + 1):
+        try:
+            response = requests.get(
+                f"{ARCTIC}/api/posts/search",
+                params={"subreddit": "udemyfreeebies", "limit": limit, "sort": "desc"},
+                timeout=15,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+            posts = response.json().get("data")
+            if not isinstance(posts, list) or not posts:
+                raise RuntimeError("Empty or invalid 'data' in response")
+            return posts
+        except Exception as e:
+            last_error = e
+            if attempt < RETRIES:
+                print(f"Attempt {attempt + 1}/{RETRIES + 1} failed: {e}")
+                print(f"Retry in {RETRY_WAIT_S}s ({RETRIES - attempt} retries left)...")
+                time.sleep(RETRY_WAIT_S)
+    raise RuntimeError(f"Gave up after {RETRIES + 1} attempts. Last error: {last_error}")
+
 
 print("--- Scraper Hit Verification ---")
 try:
-    print(f"Scraping {SUBREDDIT_URL}...")
-    response = session.get(SUBREDDIT_URL)
-    
-    if response.status_code == 429:
-        raise Exception("Blocked by Reddit (Too Many Requests). Wait a while.")
-    
-    if response.status_code != 200:
-        raise Exception(f"Error: {response.status_code}")
-
-    feed = feedparser.parse(response.content)
+    print(f"Scraping {ARCTIC} r/udemyfreeebies...")
+    posts = fetch_posts()
     found_count = 0
 
-    for entry in feed.entries[1:]:
-        title = entry.title
-        html_body = entry.content[0].value if entry.get("content") else ""
-        selftext = BeautifulSoup(html_body, "html.parser").get_text("\n", strip=True)
+    for post in posts:
+        title = post.get("title", "")
+        selftext = post.get("selftext") or ""
         full_text = f"{title} \n {selftext}"
 
         print(f"- {title}")
@@ -59,7 +59,7 @@ try:
             print("\n" + "=" * 40)
             print("MATCH FOUND!")
             print(f"Title: {title}")
-            print(f"Link: {entry.link}")
+            print(f"Link: https://www.reddit.com{post.get('permalink', '')}")
             print("=" * 40)
             found_count += 1
 
@@ -68,3 +68,4 @@ try:
 
 except Exception as e:
     print(f"CRITICAL FAILURE: {e}")
+    sys.exit(1)
